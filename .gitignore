@@ -1,0 +1,39 @@
+# Environment files
+.env
+.env.*
+!.env.example
+backend/.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+venv/
+.venv/
+backend/venv/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Build and logs
+dist/
+build/
+*.log
+
+# IDE
+.vscode/
+.idea/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Uploaded files
+uploads/
+storage/
+
+# Database
+*.db
+*.sqlite3
