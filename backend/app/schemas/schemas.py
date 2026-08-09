@@ -108,6 +108,7 @@ class TaskCreate(BaseModel):
     description: Optional[str] = None
     assigned_to_id: str
     due_date: Optional[datetime] = None
+    priority: Optional[str] = "medium"  # low, medium, high
 
 
 class TaskOut(BaseModel):
@@ -121,6 +122,8 @@ class TaskOut(BaseModel):
     status: str
     created_at: datetime
     due_date: Optional[datetime] = None
+    priority: str
+    email_status: str
 
     class Config:
         from_attributes = True

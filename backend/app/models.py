@@ -142,6 +142,8 @@ class Task(Base):
     status = Column(String, default="pending")  # pending, in_progress, completed
     created_at = Column(DateTime, default=datetime.utcnow)
     due_date = Column(DateTime, nullable=True)
+    priority = Column(String, default="medium")  # low, medium, high
+    email_status = Column(String, default="pending")  # pending, sent, failed
 
     assigned_to = relationship("User", foreign_keys=[assigned_to_id])
     assigned_by = relationship("User", foreign_keys=[assigned_by_id])

@@ -30,18 +30,25 @@ def create_task(
         assigned_by_id=admin.id,
         status="pending",
         due_date=payload.due_date,
+        priority=payload.priority or "medium",
+        email_status="pending",
     )
     db.add(new_task)
+
+    # Send email notification to assignee in the same transaction
+    try:
+        success = send_task_assignment_email(
+            user_email=assignee.email,
+            task_title=new_task.title,
+            task_desc=new_task.description,
+            assigner_name=admin.full_name or admin.email
+        )
+        new_task.email_status = "sent" if success else "failed"
+    except Exception:
+        new_task.email_status = "failed"
+
     db.commit()
     db.refresh(new_task)
-
-    # Send email notification to assignee
-    send_task_assignment_email(
-        user_email=assignee.email,
-        task_title=new_task.title,
-        task_desc=new_task.description,
-        assigner_name=admin.full_name or admin.email
-    )
 
     # Populate names for response schema
     task_out = TaskOut.model_validate(new_task)

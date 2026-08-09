@@ -139,7 +139,7 @@ export async function listTasks() {
   return res.data;
 }
 
-export async function createTask(payload: { title: string; description?: string; assigned_to_id: string; due_date?: string }) {
+export async function createTask(payload: { title: string; description?: string; assigned_to_id: string; due_date?: string; priority?: string }) {
   const res = await client.post("/api/tasks", payload);
   return res.data;
 }

@@ -88,7 +88,7 @@ def store_conversation_node(state: GraphState) -> GraphState:
                 "Keep the tone helpful, professional, and engaging. If the user greets you or says hi, greet them back warmly."
             )
             fallback_answer = chat_completion(
-                conv_prompt, state["question"], model=settings.groq_model_mini, temperature=0.7
+                conv_prompt, state["question"], model=settings.groq_model, temperature=0.7
             )
             state["final_answer"] = fallback_answer
             state["confidence"] = 0.8
@@ -251,7 +251,7 @@ def _build_conversational_fallback(question: str, conversation_id: str = None, d
         )
 
         answer = chat_completion(
-            conv_prompt, question, model=settings.groq_model_mini, temperature=0.7
+            conv_prompt, question, model=settings.groq_model, temperature=0.7
         )
         latency = int((time.time() - start) * 1000)
 
@@ -301,6 +301,10 @@ def _build_conversational_fallback(question: str, conversation_id: str = None, d
 
 
 def run_pipeline(question: str, conversation_id: str = None, document_ids=None) -> GraphState:
+    # If no documents are selected or active, route directly to conversational fallback
+    if not document_ids:
+        return _build_conversational_fallback(question, conversation_id, document_ids)
+
     graph = get_graph()
     initial_state: GraphState = {
         "question": question,

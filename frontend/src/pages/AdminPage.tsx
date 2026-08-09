@@ -43,6 +43,7 @@ export default function AdminPage() {
     description: "",
     assignedToId: "",
     dueDate: "",
+    priority: "medium",
   });
 
   const refreshData = () => {
@@ -97,8 +98,9 @@ export default function AdminPage() {
         description: assignFormData.description,
         assigned_to_id: assignFormData.assignedToId,
         due_date: assignFormData.dueDate ? new Date(assignFormData.dueDate).toISOString() : undefined,
+        priority: assignFormData.priority,
       });
-      setAssignFormData({ title: "", description: "", assignedToId: "", dueDate: "" });
+      setAssignFormData({ title: "", description: "", assignedToId: "", dueDate: "", priority: "medium" });
       setActiveTab("tasks");
       refreshData();
       alert("Task created and assigned successfully!");
@@ -440,7 +442,7 @@ export default function AdminPage() {
                 <tr className="border-b border-brass/10 text-xs font-mono text-paper/40 tracking-wider">
                   <th className="pb-3 pr-4 font-normal">Task Summary</th>
                   <th className="pb-3 pr-4 font-normal">Assigned To</th>
-                  <th className="pb-3 pr-4 font-normal">Assigned By</th>
+                  <th className="pb-3 pr-4 font-normal">Priority</th>
                   <th className="pb-3 pr-4 text-center">Status</th>
                   <th className="pb-3 pr-4 text-right">Due Date</th>
                   <th className="pb-3 text-right">Action</th>
@@ -454,7 +456,18 @@ export default function AdminPage() {
                       {t.description && <p className="text-xs text-paper/40 truncate">{t.description}</p>}
                     </td>
                     <td className="py-3.5 pr-4 font-mono text-xs text-paper/50">{t.assigned_to_name}</td>
-                    <td className="py-3.5 pr-4 font-mono text-xs text-paper/40">{t.assigned_by_name}</td>
+                    <td className="py-3.5 pr-4">
+                      <span className={clsx(
+                        "text-[9px] font-mono uppercase tracking-wider px-2 py-0.5 rounded border",
+                        t.priority === "high"
+                          ? "text-rose-400 bg-rose-500/10 border-rose-500/30"
+                          : t.priority === "medium"
+                          ? "text-amber-400 bg-amber-500/10 border-amber-500/30"
+                          : "text-emerald-400 bg-emerald-500/10 border-emerald-500/30"
+                      )}>
+                        {t.priority || "medium"}
+                      </span>
+                    </td>
                     <td className="py-3.5 pr-4 text-center">
                       <span className={clsx(
                         "text-[9px] font-mono uppercase tracking-wider px-2 py-0.5 rounded border",
@@ -530,7 +543,7 @@ export default function AdminPage() {
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div>
                 <label className="block text-xs font-mono text-paper/60 uppercase tracking-wider mb-2">
                   Assign To User
@@ -548,6 +561,23 @@ export default function AdminPage() {
                       {u.full_name || u.email} ({u.role})
                     </option>
                   ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-mono text-paper/60 uppercase tracking-wider mb-2">
+                  Priority
+                </label>
+                <select
+                  name="priority"
+                  required
+                  value={assignFormData.priority}
+                  onChange={handleAssignInputChange}
+                  className="w-full px-4 py-2.5 bg-ink-100 border border-brass/10 rounded-md text-paper text-sm focus:border-brass/40 outline-none transition-all"
+                >
+                  <option value="low" className="bg-[#112225] text-paper">Low</option>
+                  <option value="medium" className="bg-[#112225] text-paper">Medium</option>
+                  <option value="high" className="bg-[#112225] text-paper">High</option>
                 </select>
               </div>
 
@@ -588,7 +618,7 @@ export default function AdminPage() {
               <button
                 type="button"
                 onClick={() => {
-                  setAssignFormData({ title: "", description: "", assignedToId: "", dueDate: "" });
+                  setAssignFormData({ title: "", description: "", assignedToId: "", dueDate: "", priority: "medium" });
                   setActiveTab("tasks");
                 }}
                 className="px-6 py-2.5 border border-brass/25 text-brass font-semibold rounded-md hover:bg-brass/5 transition-all text-xs font-mono"

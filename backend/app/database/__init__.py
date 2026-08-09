@@ -28,3 +28,15 @@ def init_db() -> None:
             conn.commit()
         except Exception:
             pass
+        # Add priority to tasks
+        try:
+            conn.execute(text("ALTER TABLE tasks ADD COLUMN priority VARCHAR DEFAULT 'medium'"))
+            conn.commit()
+        except Exception:
+            pass
+        # Add email_status to tasks
+        try:
+            conn.execute(text("ALTER TABLE tasks ADD COLUMN email_status VARCHAR DEFAULT 'pending'"))
+            conn.commit()
+        except Exception:
+            pass
