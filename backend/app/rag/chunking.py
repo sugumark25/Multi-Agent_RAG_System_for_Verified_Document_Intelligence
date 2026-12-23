@@ -1,49 +1,52 @@
-"""PDF/text chunking with page tracking for citation support."""
+import re
 from dataclasses import dataclass
-from typing import List
+from functools import lru_cache
 
 import tiktoken
 from pypdf import PdfReader
 
-encoder = tiktoken.get_encoding("cl100k_base")
+from app.config.config import get_settings
 
 
-@dataclass
+@dataclass(frozen=True)
 class Chunk:
     text: str
     page: int
     chunk_index: int
 
 
-def extract_pages(file_path: str) -> List[str]:
-    """Returns list of page texts (1-indexed pages)."""
-    reader = PdfReader(file_path)
-    return [page.extract_text() or "" for page in reader.pages]
+@lru_cache
+def encoder():
+    return tiktoken.get_encoding("cl100k_base")
 
 
-def chunk_text(text: str, max_tokens: int = 300, overlap_tokens: int = 50) -> List[str]:
-    """Token-aware sliding-window chunking."""
-    tokens = encoder.encode(text)
-    if not tokens:
-        return []
-    chunks = []
-    start = 0
-    while start < len(tokens):
+def chunk_text(text: str, max_tokens=300, overlap=50):
+    if not 0 <= overlap < max_tokens:
+        raise ValueError("Overlap must be smaller than chunk size")
+    tokens = encoder().encode(text, disallowed_special=())
+    for start in range(0, len(tokens), max_tokens - overlap):
         end = min(start + max_tokens, len(tokens))
-        chunks.append(encoder.decode(tokens[start:end]))
+        value = encoder().decode(tokens[start:end]).strip()
+        if value:
+            yield value
         if end == len(tokens):
             break
-        start = end - overlap_tokens
-    return chunks
 
 
-def chunk_document(file_path: str, max_tokens: int = 300, overlap_tokens: int = 50) -> List[Chunk]:
-    pages = extract_pages(file_path)
-    all_chunks: List[Chunk] = []
-    idx = 0
-    for page_num, page_text in enumerate(pages, start=1):
-        for c in chunk_text(page_text, max_tokens, overlap_tokens):
-            if c.strip():
-                all_chunks.append(Chunk(text=c, page=page_num, chunk_index=idx))
-                idx += 1
-    return all_chunks
+def chunk_document(path):
+    s = get_settings()
+    reader = PdfReader(path)
+    if reader.is_encrypted:
+        raise ValueError("Encrypted PDFs are not supported")
+    if len(reader.pages) > s.max_pdf_pages:
+        raise ValueError("PDF exceeds page limit")
+    chunks = []
+    for page_number, page in enumerate(reader.pages, 1):
+        content = re.sub(r"\s+", " ", page.extract_text() or "").strip()
+        for text in chunk_text(content):
+            chunks.append(Chunk(text, page_number, len(chunks)))
+            if len(chunks) > s.max_chunks:
+                raise ValueError("PDF exceeds chunk limit")
+    if not chunks:
+        raise ValueError("No extractable text; scanned PDFs require OCR before upload")
+    return chunks, len(reader.pages)

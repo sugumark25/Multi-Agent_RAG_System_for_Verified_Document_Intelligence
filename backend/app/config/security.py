@@ -1,42 +1,36 @@
-from datetime import datetime, timedelta
-from typing import Optional
+import time
 
-from jose import jwt, JWTError, ExpiredSignatureError
-from passlib.context import CryptContext
+import jwt
 
-from app.config.config import settings
-
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+from app.config.config import get_settings
 
 
-def hash_password(password: str) -> str:
-    return pwd_context.hash(password)
-
-
-def verify_password(plain: str, hashed: str) -> bool:
-    return pwd_context.verify(plain, hashed)
-
-
-def create_access_token(subject: str, expires_minutes: Optional[int] = None) -> str:
-    expire = datetime.utcnow() + timedelta(
-        minutes=expires_minutes or settings.jwt_expire_minutes
+def create_access_token(user_id: str) -> str:
+    settings = get_settings()
+    now = int(time.time())
+    return jwt.encode(
+        {
+            "sub": user_id,
+            "iat": now,
+            "exp": now + settings.jwt_expire_minutes * 60,
+            "iss": "docchat-google",
+            "aud": "docchat-api",
+        },
+        settings.jwt_secret,
+        algorithm="HS256",
     )
-    payload = {"sub": subject, "exp": expire}
-    return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
-def decode_access_token(token: str) -> Optional[str]:
-    """Returns the user id if the token is valid, else None.
-
-    Only catches JWT-specific failures (expired, malformed, bad signature) —
-    anything else propagates so real bugs aren't masked as "invalid token".
-    """
+def decode_access_token(token: str) -> str | None:
     try:
-        payload = jwt.decode(
-            token, settings.jwt_secret, algorithms=[settings.jwt_algorithm]
+        data = jwt.decode(
+            token,
+            get_settings().jwt_secret,
+            algorithms=["HS256"],
+            issuer="docchat-google",
+            audience="docchat-api",
+            options={"require": ["sub", "exp", "iat"]},
         )
-        return payload.get("sub")
-    except ExpiredSignatureError:
-        return None
-    except JWTError:
+        return str(data["sub"])
+    except jwt.InvalidTokenError:
         return None

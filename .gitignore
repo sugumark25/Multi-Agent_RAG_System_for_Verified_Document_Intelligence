@@ -1,39 +1,138 @@
-# Environment files
+
+# ==========================================
+# Environment Variables and Secrets
+# ==========================================
 .env
 .env.*
 !.env.example
-backend/.env
+!.env.sample
 
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+client_secret*.json
+service-account*.json
+secrets/
+
+# ==========================================
 # Python
+# ==========================================
 __pycache__/
 *.py[cod]
-*.pyo
-venv/
-.venv/
-backend/venv/
-
-# Testing
+*$py.class
+*.so
+*.egg-info/
+.eggs/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 
-# Build and logs
+# ==========================================
+# Python Virtual Environments
+# ==========================================
+.venv/
+venv/
+env/
+ENV/
+
+# ==========================================
+# React / Vite / Node.js
+# ==========================================
+node_modules/
 dist/
 build/
+.vite/
+.next/
+coverage/
+*.tsbuildinfo
+
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ==========================================
+# Database Files
+# ==========================================
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+dump.rdb
+appendonly.aof
+
+# ==========================================
+# Docker Persistent Storage
+# ==========================================
+qdrant_storage/
+qdrant_data/
+redis_data/
+minio_data/
+postgres_data/
+docker-data/
+
+# ==========================================
+# AI / ML Models and Cache
+# ==========================================
+.cache/
+huggingface_cache/
+model_cache/
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.ckpt
+
+# ==========================================
+# RAG Documents and Generated Data
+# ==========================================
+uploads/
+uploaded_files/
+processed_documents/
+vector_storage/
+bm25_index/
+temp/
+tmp/
+
+# ==========================================
+# Logs
+# ==========================================
+logs/
 *.log
 
-# IDE
+# ==========================================
+# IDE and Editors
+# ==========================================
 .vscode/
 .idea/
+*.swp
+*.swo
 
-# Frontend
-frontend/node_modules/
-frontend/dist/
+# ==========================================
+# Operating System
+# ==========================================
+.DS_Store
+Thumbs.db
+desktop.ini
 
-# Uploaded files
-uploads/
-storage/
+# ==========================================
+# Archives and Backup Files
+# ==========================================
+*.zip
+*.rar
+*.7z
+*.bak
+*.backup
 
-# Database
-*.db
-*.sqlite3
+# ==========================================
+# Jupyter Notebook
+# ==========================================
+.ipynb_checkpoints/

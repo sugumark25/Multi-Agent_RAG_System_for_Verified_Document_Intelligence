@@ -1,113 +1,45 @@
-# app/main.py
-
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import update
 
+from app.api import analytics, auth, chat, documents, health, host, tasks
+from app.config.config import get_settings
 from app.database import init_db
-
-# Import API routers
-from app.api import (
-    auth,
-    upload,
-    chat,
-    analytics,
-    admin,
-    health,
-    tasks,
-)
+from app.database.session import SessionLocal
+from app.models import Document
 
 
-# -------------------------------
-# Application Startup Lifecycle
-# -------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("Starting DocChat AI Server...")
-
-    # Initialize database tables
     init_db()
-
-    print("Database initialized successfully.")
-
+    # Designed for one backend worker. Any unfinished ingestion after a restart
+    # is made retryable instead of incorrectly staying in processing forever.
+    with SessionLocal() as db:
+        db.execute(update(Document).where(Document.status == "processing").values(status="failed"))
+        db.commit()
     yield
 
-    print("Shutting down DocChat AI Server...")
+
+def create_app():
+    settings = get_settings()
+    app = FastAPI(title=settings.app_name, version="2.1.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+    for module in (auth, documents, chat, analytics, health, host, tasks):
+        app.include_router(module.router)
+
+    @app.get("/")
+    def root():
+        return {"message": "DocChat AI API", "version": "2.1.0", "status": "running"}
+
+    return app
 
 
-# -------------------------------
-# FastAPI Application
-# -------------------------------
-app = FastAPI(
-    title="DocChat AI",
-    description="Multi-Agent RAG System for Verified Document Intelligence",
-    version="1.0.0",
-    lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
-)
-
-
-# -------------------------------
-# CORS Configuration
-# -------------------------------
-origins = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-]
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-# -------------------------------
-# Register Routers
-# -------------------------------
-app.include_router(auth.router, tags=["Authentication"])
-
-app.include_router(upload.router, tags=["Upload"])
-
-app.include_router(chat.router, tags=["Chat"])
-
-app.include_router(
-    analytics.router,
-    tags=["Analytics"],
-)
-
-app.include_router(admin.router, tags=["Admin"])
-
-app.include_router(tasks.router, tags=["Tasks"])
-
-app.include_router(health.router, tags=["Health"])
-
-
-# -------------------------------
-# Root Endpoint
-# -------------------------------
-@app.get("/")
-async def root():
-    return {
-        "message": "Welcome to DocChat AI API",
-        "version": "1.0.0",
-        "status": "running",
-    }
-
-
-# -------------------------------
-# Health Check Endpoint
-# -------------------------------
-@app.get("/api/health")
-async def health_check():
-    return {
-        "status": "healthy",
-        "service": "DocChat AI",
-        "version": "1.0.0",
-    }
+app = create_app()

@@ -1,127 +1,208 @@
-"""LLM client: chat completions via Groq (OpenAI-compatible API),
-embeddings via a local sentence-transformers model (no API key, no quota).
-"""
 import json
-from typing import List
+import math
+from functools import lru_cache
+from threading import Lock
 
-from openai import (
-    OpenAI,
-    RateLimitError,
-    AuthenticationError,
-    APIConnectionError,
-    APIStatusError,
-)
-from sentence_transformers import SentenceTransformer
+from openai import OpenAI
 
-from app.config.config import settings
+from app.config.config import get_settings
 
-_groq_client: OpenAI | None = None
-_embedder: SentenceTransformer | None = None
+import logging
+from openai import BadRequestError
 
+logger = logging.getLogger(__name__)
 
-class LLMQuotaError(Exception):
-    """Raised when the provider account has no available quota/credit."""
-
-
-class LLMAuthError(Exception):
-    """Raised when the API key is missing or invalid."""
-
-
-class LLMConnectionError(Exception):
-    """Raised when the provider API cannot be reached at all."""
-
-
-def get_client() -> OpenAI:
-    global _groq_client
-    if _groq_client is None:
-        if not settings.groq_api_key:
-            raise LLMAuthError(
-                "GROQ_API_KEY is not set. Add it to backend/.env "
-                "(get a free key at https://console.groq.com/keys)."
-            )
-        _groq_client = OpenAI(
-            api_key=settings.groq_api_key,
-            base_url="https://api.groq.com/openai/v1",
-        )
-    return _groq_client
-
-
-def get_embedder() -> SentenceTransformer:
-    global _embedder
-    if _embedder is None:
-        _embedder = SentenceTransformer(settings.embedding_model)
-    return _embedder
-
-
-def _translate_provider_error(e: Exception) -> Exception:
-    if isinstance(e, RateLimitError):
-        return LLMQuotaError(f"Groq rate limit / quota hit: {e}")
-    if isinstance(e, AuthenticationError):
-        return LLMAuthError(f"Groq rejected the API key: {e}")
-    if isinstance(e, APIConnectionError):
-        return LLMConnectionError(f"Could not reach the Groq API: {e}")
-    if isinstance(e, APIStatusError):
-        return LLMConnectionError(f"Groq API returned an error (status {e.status_code}): {e}")
-    return e
-
-
-def embed_texts(texts: List[str]) -> List[List[float]]:
-    """Runs locally — no network call, no API key, no quota limit."""
-    embedder = get_embedder()
-    vectors = embedder.encode(texts, normalize_embeddings=True)
-    return vectors.tolist()
-
-
-def chat_completion(system: str, user: str, model: str | None = None, temperature: float = 0.2) -> str:
-    client = get_client()
-    try:
-        resp = client.chat.completions.create(
-            model=model or settings.groq_model_mini,
-            temperature=temperature,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-        )
-    except Exception as e:
-        raise _translate_provider_error(e) from e
-    return resp.choices[0].message.content or ""
-
-
-def chat_completion_json(system: str, user: str, model: str | None = None) -> dict:
-    """Forces a JSON-only response for structured agent outputs."""
-    client = get_client()
-    try:
-        resp = client.chat.completions.create(
-            model=model or settings.groq_model_mini,
-            temperature=0,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-        )
-    except Exception as e:
-        raise _translate_provider_error(e) from e
-    raw = resp.choices[0].message.content or "{}"
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return {}
-
-
-def score_relevance_batch(query: str, passages: List[str]) -> List[float]:
-    if not passages:
-        return []
-    numbered = "\n".join(f"[{i}] {p[:600]}" for i, p in enumerate(passages))
-    system = (
-        "You are a relevance scoring engine. Score how relevant each numbered "
-        "passage is to the query, from 0.0 (irrelevant) to 1.0 (directly answers it). "
-        'Return strict JSON: {"scores": [<float>, ...]} in the same order as given.'
+@lru_cache
+def get_client():
+    s = get_settings()
+    if not s.groq_api_key:
+        raise RuntimeError("Groq API key is not configured")
+    return OpenAI(
+        base_url="https://api.groq.com/openai/v1", api_key=s.groq_api_key, timeout=30.0, max_retries=1
     )
-    user = f"Query: {query}\n\nPassages:\n{numbered}"
-    result = chat_completion_json(system, user)
-    scores = result.get("scores")
-    if not scores or len(scores) != len(passages):
-        return [0.5 for _ in passages]
-    return scores
+
+
+@lru_cache
+def get_embedder():
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer(get_settings().embedding_model)
+
+
+_embedding_lock = Lock()
+
+
+def embed_texts(texts: list[str], *, query=False) -> list[list[float]]:
+    if not texts:
+        return []
+    if query and "bge-small" in get_settings().embedding_model.lower():
+        texts = ["Represent this sentence for searching relevant passages: " + t for t in texts]
+    with _embedding_lock:
+        vectors = get_embedder().encode(texts, normalize_embeddings=True, batch_size=32).tolist()
+    if any(len(v) != get_settings().embedding_dim or not all(math.isfinite(x) for x in v) for v in vectors):
+        raise RuntimeError("Embedding model dimension or values do not match configuration")
+    return vectors
+
+
+
+def chat_completion(
+    system: str,
+    user: str,
+    *,
+    model: str | None = None,
+    temperature=0.1
+) -> str:
+
+    selected_model = (
+        model or get_settings().groq_model_mini
+    )
+
+    messages = [
+        {
+            "role": "system",
+            "content": system,
+        },
+        {
+            "role": "user",
+            "content": user,
+        },
+    ]
+
+    for attempt in range(2):
+
+        params = {
+            "model": selected_model,
+            "temperature": temperature,
+            "messages": messages,
+            "max_completion_tokens": (
+                4096 if attempt == 0 else 8192
+            ),
+        }
+
+        # GPT-OSS reasoning configuration
+        if selected_model.startswith("openai/gpt-oss"):
+            params["reasoning_effort"] = "low"
+
+        result = get_client().chat.completions.create(
+            **params
+        )
+
+        if not result.choices:
+
+            logger.warning(
+                "No completion choices: model=%s attempt=%s",
+                selected_model,
+                attempt + 1,
+            )
+
+            continue
+
+        choice = result.choices[0]
+
+        content = (
+            choice.message.content or ""
+        ).strip()
+
+        finish_reason = choice.finish_reason
+
+        logger.info(
+            "LLM response: model=%s finish_reason=%s "
+            "content_length=%s",
+            selected_model,
+            finish_reason,
+            len(content),
+        )
+
+        if content and finish_reason == "stop":
+            return content
+
+        logger.warning(
+            "Empty or incomplete LLM response: "
+            "model=%s attempt=%s finish_reason=%s",
+            selected_model,
+            attempt + 1,
+            finish_reason,
+        )
+
+    raise RuntimeError(
+        f"Model {selected_model} failed to produce "
+        "a complete answer after two attempts"
+    )
+
+
+def chat_completion_json(
+    system: str,
+    user: str,
+    *,
+    model: str | None = None
+) -> dict:
+
+    selected_model = model or get_settings().groq_model
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                system
+                + "\nReturn exactly one valid JSON object."
+                + "\nDo not include Markdown or code fences."
+                + "\nUse valid JSON booleans and numbers."
+            ),
+        },
+        {
+            "role": "user",
+            "content": user,
+        },
+    ]
+
+    for attempt in range(2):
+
+        try:
+            params = {
+                "model": selected_model,
+                "temperature": 0,
+                "messages": messages,
+                "response_format": {"type": "json_object"},
+                "max_completion_tokens": 4096,
+            }
+
+            if selected_model.startswith("openai/gpt-oss"):
+                params["reasoning_effort"] = "low"
+
+            result = get_client().chat.completions.create(
+                **params
+            )
+
+            content = result.choices[0].message.content
+
+            if not content:
+                raise ValueError("Empty JSON response")
+
+            data = json.loads(content)
+
+            if not isinstance(data, dict):
+                raise ValueError("Expected a JSON object")
+
+            return data
+
+        except (BadRequestError, ValueError) as error:
+
+            logger.warning(
+                "JSON generation failed: model=%s attempt=%s",
+                selected_model,
+                attempt + 1,
+            )
+
+            if isinstance(error, BadRequestError):
+                if "failed to validate json" not in str(error).lower():
+                    raise
+
+            if attempt == 1:
+                raise
+
+            messages[0]["content"] += (
+                "\nEnsure the JSON object is complete, "
+                "concise and syntactically valid."
+            )
+
+    raise RuntimeError("JSON generation failed")

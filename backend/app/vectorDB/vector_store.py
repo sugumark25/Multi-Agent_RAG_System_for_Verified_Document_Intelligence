@@ -1,150 +1,124 @@
-"""Qdrant-backed vector store for chunk embeddings.
+from functools import lru_cache
+from uuid import NAMESPACE_URL, uuid5
 
-This module defensively handles Qdrant being unavailable so the rest of the
-application can continue to run (e.g. during local development without
-containers). When Qdrant is unreachable the functions return safe fallbacks
-and log a warning.
-"""
-from typing import List, Optional
-import uuid
-import logging
+from qdrant_client import QdrantClient, models
 
-from qdrant_client import QdrantClient
-from qdrant_client.http import models as qm
-
-from app.config.config import settings
-from app.services.llm_client import embed_texts
-
-logger = logging.getLogger(__name__)
+from app.config.config import get_settings
+from app.services import llm_client
 
 
-def _get_client() -> Optional[QdrantClient]:
-    try:
-        return QdrantClient(url=settings.qdrant_url)
-    except Exception as e:
-        logger.warning("Qdrant client init failed: %s", e)
-        return None
-
-
-_VECTOR_SIZE = 384  # BAAI/bge-small-en-v1.5 dimension
+@lru_cache
+def get_client():
+    s = get_settings()
+    return QdrantClient(
+        url=s.qdrant_url, api_key=s.qdrant_api_key or None, timeout=15, check_compatibility=False
+    )
 
 
 def ensure_collection():
-    client = _get_client()
-    if not client:
-        logger.debug("Skipping ensure_collection because Qdrant is unavailable")
-        return
-
-    try:
-        collections = [c.name for c in client.get_collections().collections]
-        if settings.qdrant_collection not in collections:
+    client = get_client()
+    s = get_settings()
+    if not client.collection_exists(s.qdrant_collection):
+        try:
             client.create_collection(
-                collection_name=settings.qdrant_collection,
-                vectors_config=qm.VectorParams(size=_VECTOR_SIZE, distance=qm.Distance.COSINE),
+                s.qdrant_collection,
+                vectors_config=models.VectorParams(size=s.embedding_dim, distance=models.Distance.COSINE),
             )
-    except Exception as e:
-        logger.warning("Could not ensure Qdrant collection: %s", e)
+        except Exception:
+            if not client.collection_exists(s.qdrant_collection):
+                raise
+        for key in ("owner_id", "document_id"):
+            client.create_payload_index(s.qdrant_collection, key, models.PayloadSchemaType.KEYWORD)
+    info = client.get_collection(s.qdrant_collection)
+    config = info.config.params.vectors
+    if (
+        not isinstance(config, models.VectorParams)
+        or config.size != s.embedding_dim
+        or config.distance != models.Distance.COSINE
+    ):
+        raise RuntimeError("Qdrant collection does not match embedding configuration")
 
 
-def upsert_chunks(document_id: str, filename: str, chunks: List) -> int:
-    """chunks: List[rag.chunking.Chunk]"""
-    client = _get_client()
-    if not client:
-        return 0
-
-    try:
-        ensure_collection()
-        texts = [c.text for c in chunks]
-        vectors = embed_texts(texts)
-
-        points = []
-        for chunk, vector in zip(chunks, vectors):
-            points.append(
-                qm.PointStruct(
-                    id=str(uuid.uuid4()),
-                    vector=vector,
-                    payload={
-                        "document_id": document_id,
-                        "filename": filename,
-                        "page": chunk.page,
-                        "chunk_index": chunk.chunk_index,
-                        "text": chunk.text,
-                    },
-                )
-            )
-        client.upsert(collection_name=settings.qdrant_collection, points=points)
-        return len(points)
-    except Exception as e:
-        logger.warning("Failed to upsert chunks to Qdrant: %s", e)
-        return 0
-
-
-def vector_search(query: str, document_ids: Optional[List[str]] = None, top_k: int = 10):
-    client = _get_client()
-    if not client:
-        logger.debug("Qdrant unavailable, returning empty vector search result")
-        return []
-
-    try:
-        ensure_collection()
-        query_vector = embed_texts([query])[0]
-
-        query_filter = None
-        if document_ids:
-            query_filter = qm.Filter(
-                must=[qm.FieldCondition(key="document_id", match=qm.MatchAny(any=document_ids))]
-            )
-
-        results = client.search(
-            collection_name=settings.qdrant_collection,
-            query_vector=query_vector,
-            query_filter=query_filter,
-            limit=top_k,
-        )
-        return [
-            {
-                "id": r.id,
-                "score": r.score,
-                "document_id": r.payload.get("document_id"),
-                "filename": r.payload.get("filename"),
-                "page": r.payload.get("page"),
-                "text": r.payload.get("text"),
-            }
-            for r in results
+def scope(owner_id: str, document_ids: list[str]):
+    if not owner_id or not document_ids:
+        raise ValueError("A user and explicit document scope are required")
+    return models.Filter(
+        must=[
+            models.FieldCondition(key="owner_id", match=models.MatchValue(value=owner_id)),
+            models.FieldCondition(key="document_id", match=models.MatchAny(any=document_ids)),
         ]
-    except Exception as e:
-        logger.warning("Vector search failed: %s", e)
+    )
+
+
+def upsert_chunks(owner_id: str, document_id: str, filename: str, chunks) -> int:
+    ensure_collection()
+    client = get_client()
+    collection = get_settings().qdrant_collection
+    for start in range(0, len(chunks), 64):
+        batch = chunks[start : start + 64]
+        vectors = llm_client.embed_texts([c.text for c in batch])
+        points = [
+            models.PointStruct(
+                id=str(uuid5(NAMESPACE_URL, f"docchat:{owner_id}:{document_id}:{c.chunk_index}")),
+                vector=vector,
+                payload={
+                    "owner_id": owner_id,
+                    "document_id": document_id,
+                    "filename": filename,
+                    "page": c.page,
+                    "chunk_index": c.chunk_index,
+                    "text": c.text,
+                },
+            )
+            for c, vector in zip(batch, vectors, strict=True)
+        ]
+        client.upsert(collection_name=collection, points=points, wait=True)
+    return len(chunks)
+
+
+def vector_search(query: str, owner_id: str, document_ids: list[str], top_k=20):
+    if not document_ids:
         return []
+    ensure_collection()
+    result = get_client().query_points(
+        collection_name=get_settings().qdrant_collection,
+        query=llm_client.embed_texts([query], query=True)[0],
+        query_filter=scope(owner_id, document_ids),
+        limit=top_k,
+        with_payload=True,
+        with_vectors=False,
+    )
+    return [{"id": str(p.id), **(p.payload or {}), "score": float(p.score)} for p in result.points]
 
 
-def fetch_all_chunks_for_bm25(document_ids: List[str]) -> List[dict]:
-    """Scroll through Qdrant to build the BM25 corpus for a doc set."""
-    client = _get_client()
-    if not client:
-        logger.debug("Qdrant unavailable, returning empty BM25 corpus")
+def fetch_all_chunks_for_bm25(owner_id: str, document_ids: list[str]):
+    if not document_ids:
         return []
-
-    try:
-        ensure_collection()
-        query_filter = qm.Filter(
-            must=[qm.FieldCondition(key="document_id", match=qm.MatchAny(any=document_ids))]
-        )
-        points, _ = client.scroll(
-            collection_name=settings.qdrant_collection,
-            scroll_filter=query_filter,
-            limit=1000,
+    ensure_collection()
+    client = get_client()
+    result, offset = [], None
+    while True:
+        points, offset = client.scroll(
+            collection_name=get_settings().qdrant_collection,
+            scroll_filter=scope(owner_id, document_ids),
+            limit=256,
+            offset=offset,
             with_payload=True,
+            with_vectors=False,
         )
-        return [
-            {
-                "id": p.id,
-                "document_id": p.payload.get("document_id"),
-                "filename": p.payload.get("filename"),
-                "page": p.payload.get("page"),
-                "text": p.payload.get("text"),
-            }
-            for p in points
-        ]
-    except Exception as e:
-        logger.warning("Failed to scroll Qdrant points: %s", e)
-        return []
+        result.extend({"id": str(p.id), **(p.payload or {})} for p in points)
+        if offset is None:
+            return result
+        if len(result) > 100000:
+            raise RuntimeError("Document scope too large; select fewer documents")
+
+
+def delete_document(owner_id: str, document_id: str):
+    client = get_client()
+    name = get_settings().qdrant_collection
+    if client.collection_exists(name):
+        client.delete(
+            collection_name=name,
+            points_selector=models.FilterSelector(filter=scope(owner_id, [document_id])),
+            wait=True,
+        )

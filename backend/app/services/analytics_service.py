@@ -1,71 +1,54 @@
-from collections import defaultdict
-from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import Integer, func, select
 
-from app.models import AnalyticsEvent, Document, Message
+from app.models import AnalyticsEvent, Chat, Document, Message
 
 
-def log_event(db: Session, event_type: str, agent: str = None, latency_ms: int = None,
-              success: bool = True, meta: dict = None):
-    event = AnalyticsEvent(
-        event_type=event_type, agent=agent, latency_ms=latency_ms,
-        success=success, meta=meta or {},
+def get_summary(db, owner_id: str | None, *, include_content=False):
+    docs = select(func.count(Document.id))
+    messages = select(Message).join(Chat, Chat.id == Message.chat_id).where(Message.role == "assistant")
+    events = select(AnalyticsEvent)
+    if owner_id is not None:
+        docs = docs.where(Document.owner_id == owner_id)
+        messages = messages.where(Chat.owner_id == owner_id)
+        events = events.where(AnalyticsEvent.owner_id == owner_id)
+    m = messages.subquery()
+    e = events.subquery()
+    total, avg = db.execute(select(func.count(m.c.id), func.avg(m.c.confidence))).one()
+    latency = db.scalar(select(func.avg(e.c.latency_ms)).where(e.c.event_type == "query"))
+    attempted = db.scalar(
+        select(func.count(m.c.id)).where(m.c.verification_status.in_(["verified", "unverified"]))
     )
-    db.add(event)
-    db.commit()
-
-
-def get_summary(db: Session) -> dict:
-    total_documents = db.query(Document).count()
-    total_questions = db.query(Message).filter(Message.role == "assistant").count()
-
-    avg_latency = db.query(func.avg(AnalyticsEvent.latency_ms)).filter(
-        AnalyticsEvent.event_type == "query"
-    ).scalar() or 0
-
-    avg_confidence = db.query(func.avg(Message.confidence)).filter(
-        Message.role == "assistant"
-    ).scalar() or 0
-
-    total_msgs = db.query(Message).filter(Message.role == "assistant").count()
-    failed_verifications = db.query(AnalyticsEvent).filter(
-        AnalyticsEvent.event_type == "verification_fail"
-    ).count()
-    verification_success_rate = (
-        1 - (failed_verifications / total_msgs) if total_msgs else 1.0
-    )
-
-    agent_events = db.query(AnalyticsEvent.agent, AnalyticsEvent.success).filter(
-        AnalyticsEvent.agent.isnot(None)
+    verified = db.scalar(select(func.count(m.c.id)).where(m.c.verification_status == "verified"))
+    grouped = db.execute(
+        select(e.c.agent, func.count(e.c.id), func.sum(e.c.success.cast(Integer)))
+        .where(e.c.agent.is_not(None))
+        .group_by(e.c.agent)
     ).all()
-    agent_stats = defaultdict(lambda: [0, 0])  # agent -> [success_count, total_count]
-    for agent, success in agent_events:
-        agent_stats[agent][1] += 1
-        if success:
-            agent_stats[agent][0] += 1
-    agent_success_rates = {
-        agent: round(s / t, 3) if t else 0.0 for agent, (s, t) in agent_stats.items()
+    result = {
+        "total_documents": db.scalar(docs),
+        "total_questions": total,
+        "avg_response_time_ms": round(float(latency or 0), 1),
+        "avg_confidence": round(float(avg or 0), 3),
+        "verification_success_rate": round(verified / attempted, 3) if attempted else 0.0,
+        "agent_success_rates": {a: round((ok or 0) / count, 3) for a, count, ok in grouped},
+        "recent_verifications": [],
     }
-
-    recent_events = db.query(Message).filter(Message.role == "assistant").order_by(Message.created_at.desc()).limit(5).all()
-    recent_verifications = [
-        {
-            "id": msg.id,
-            "answer": msg.content[:100] + "..." if len(msg.content) > 100 else msg.content,
-            "confidence": msg.confidence,
-            "verified_claims": msg.verified_claims,
-            "unsupported_claims": msg.unsupported_claims,
-            "created_at": msg.created_at.isoformat() if msg.created_at else None
-        }
-        for msg in recent_events
-    ]
-
-    return {
-        "total_documents": total_documents,
-        "total_questions": total_questions,
-        "avg_response_time_ms": round(float(avg_latency), 1),
-        "avg_confidence": round(float(avg_confidence), 3),
-        "verification_success_rate": round(verification_success_rate, 3),
-        "agent_success_rates": agent_success_rates,
-        "recent_verifications": recent_verifications,
-    }
+    if include_content and owner_id:
+        recent = db.scalars(
+            messages.where(Message.verification_status.in_(["verified", "unverified"]))
+            .order_by(Message.created_at.desc())
+            .limit(5)
+        ).all()
+        result["recent_verifications"] = [
+            {
+                "id": r.id,
+                "answer": r.content[:100],
+                "confidence": r.confidence,
+                "verification_status": r.verification_status,
+                "verified_claims": r.verified_claims,
+                "unsupported_claims": r.unsupported_claims,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in recent
+        ]
+    return result

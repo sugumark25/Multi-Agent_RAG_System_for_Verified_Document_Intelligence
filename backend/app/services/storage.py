@@ -1,20 +1,23 @@
-﻿import os
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parents[1]
-UPLOAD_DIR = BASE_DIR.parent / "uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+from app.config.config import get_settings
 
 
-def save_upload_file(object_key: str, data: bytes) -> Path:
-    upload_path = UPLOAD_DIR / object_key
-    upload_path.parent.mkdir(parents=True, exist_ok=True)
-    upload_path.write_bytes(data)
-    return upload_path
+def resolve_storage(key: str) -> Path:
+    root = get_settings().upload_dir.resolve()
+    path = (root / key).resolve()
+    if root not in path.parents:
+        raise ValueError("Invalid file path")
+    return path
 
 
-def load_uploaded_file(object_key: str) -> bytes:
-    file_path = UPLOAD_DIR / object_key
-    if not file_path.exists():
-        raise FileNotFoundError(f"Uploaded file not found: {object_key}")
-    return file_path.read_bytes()
+def save_upload_file(key: str, data: bytes) -> Path:
+    path = resolve_storage(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as file:
+        file.write(data)
+    return path
+
+
+def delete_upload_file(key: str):
+    resolve_storage(key).unlink(missing_ok=True)

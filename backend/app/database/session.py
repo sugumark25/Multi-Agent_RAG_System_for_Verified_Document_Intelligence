@@ -1,45 +1,47 @@
-import os
+from functools import lru_cache
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
-from app.utils.env import DATABASE_URL
-
-
-def _get_database_url() -> str:
-    # Prefer the OS environment variable if set, otherwise fall back to
-    # the value loaded from app.utils.env (which itself reads .env).
-    # Finally default to a local sqlite DB for development.
-    return os.getenv("DATABASE_URL") or DATABASE_URL or "sqlite:///./docchat.db"
+from app.config.config import get_settings
 
 
-DB_URL = _get_database_url()
-connect_args = {}
-
-if DB_URL.startswith("sqlite"):
-    connect_args = {"check_same_thread": False}
+class Base(DeclarativeBase):
+    pass
 
 
-engine = create_engine(
-    DB_URL,
-    connect_args=connect_args,
-    pool_pre_ping=True,
-)
+@lru_cache
+def get_engine():
+    url = get_settings().database_url
+    kwargs = {"connect_args": {"check_same_thread": False, "timeout": 15}, "pool_pre_ping": True}
+    if url in ("sqlite://", "sqlite:///:memory:"):
+        kwargs["poolclass"] = StaticPool
+    engine = create_engine(url, **kwargs)
 
-SessionLocal = sessionmaker(
-    autocommit=False,
-    autoflush=False,
-    bind=engine,
-)
+    @event.listens_for(engine, "connect")
+    def configure_sqlite(conn, _):
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=15000")
+        if "memory" not in url:
+            conn.execute("PRAGMA journal_mode=WAL")
 
-# This was missing and caused your ImportError
-Base = declarative_base()
+    return engine
+
+
+@lru_cache
+def get_session_factory():
+    return sessionmaker(bind=get_engine(), expire_on_commit=False, autoflush=False)
+
+
+def SessionLocal() -> Session:
+    return get_session_factory()()
 
 
 def get_db():
-    db = SessionLocal()
-
-    try:
-        yield db
-    finally:
-        db.close()
+    with SessionLocal() as session:
+        try:
+            yield session
+        except Exception:
+            session.rollback()
+            raise

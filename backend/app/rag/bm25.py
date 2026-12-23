@@ -1,147 +1,64 @@
 import hashlib
-import logging
-import pickle
+import json
 import re
-from typing import Any
+from functools import lru_cache
 
 import redis
 from rank_bm25 import BM25Okapi
 
-from app.config.config import settings
-
-logger = logging.getLogger(__name__)
-
-_redis = redis.Redis.from_url(
-    settings.redis_url,
-    decode_responses=False,
-    socket_connect_timeout=2,
-    socket_timeout=2,
-)
+from app.config.config import get_settings
 
 
-def _tokenize(text: str) -> list[str]:
-    return re.findall(r"\b[a-z0-9]+\b", text.lower())
+def tokenize(text):
+    return re.findall(r"\w+", text.casefold())
 
 
-def build_index_key(
-    document_ids: list[str],
-    corpus: list[dict[str, Any]] | None = None,
-) -> str:
-    raw_parts = sorted(str(document_id) for document_id in document_ids)
-
-    if corpus:
-        raw_parts.extend(
-            f"{item.get('id')}:{len(str(item.get('text', '')))}"
-            for item in corpus
-        )
-
-    raw_value = "|".join(raw_parts)
-    digest = hashlib.sha256(raw_value.encode("utf-8")).hexdigest()
-
-    return f"bm25:{digest}"
+@lru_cache(maxsize=8)
+def _index(texts: tuple[str, ...]):
+    return BM25Okapi([tokenize(t) for t in texts])
 
 
-def build_index(
-    corpus: list[dict[str, Any]],
-) -> BM25Okapi | None:
-    tokenized_corpus = [
-        _tokenize(str(item.get("text", "")))
-        for item in corpus
+def search(corpus: list[dict], query: str, top_k=20):
+    rows = [c for c in corpus if tokenize(c["text"])]
+    tokens = tokenize(query)
+    if not rows or not tokens:
+        return []
+    scores = _index(tuple(c["text"] for c in rows)).get_scores(tokens)
+    ranked = sorted(zip(rows, scores), key=lambda item: float(item[1]), reverse=True)
+    # BM25 implementations may return zero or negative IDF for small collections.
+    return [(row, float(score)) for row, score in ranked if set(tokens).intersection(tokenize(row["text"]))][
+        :top_k
     ]
 
-    tokenized_corpus = [
-        tokens for tokens in tokenized_corpus if tokens
-    ]
 
-    if not tokenized_corpus:
-        return None
-
-    return BM25Okapi(tokenized_corpus)
-
-
-def build_and_cache_index(
-    document_ids: list[str],
-    corpus: list[dict[str, Any]],
-) -> BM25Okapi | None:
-    bm25 = build_index(corpus)
-
-    if bm25 is None:
-        return None
-
-    key = build_index_key(document_ids, corpus)
-
-    try:
-        cached_data = pickle.dumps(
-            {
-                "bm25": bm25,
-                "corpus": corpus,
-            }
-        )
-        _redis.setex(key, 3600, cached_data)
-    except redis.RedisError:
-        logger.warning(
-            "Redis unavailable; continuing without BM25 cache",
-            exc_info=True,
-        )
-
-    return bm25
-
-
-def search(
-    document_ids: list[str],
-    corpus: list[dict[str, Any]],
-    query: str,
-    top_k: int = 10,
-) -> list[tuple[dict[str, Any], float]]:
-    if not query.strip() or not corpus or top_k <= 0:
-        return []
-
-    key = build_index_key(document_ids, corpus)
-
-    bm25 = None
-    indexed_corpus = corpus
-
-    try:
-        cached = _redis.get(key)
-
-        if cached:
-            data = pickle.loads(cached)
-            bm25 = data.get("bm25")
-            indexed_corpus = data.get("corpus", corpus)
-
-    except (
-        redis.RedisError,
-        pickle.PickleError,
-        EOFError,
-        AttributeError,
-        ValueError,
-    ):
-        logger.warning(
-            "Unable to read BM25 cache; rebuilding index",
-            exc_info=True,
-        )
-
-    if bm25 is None:
-        bm25 = build_and_cache_index(document_ids, corpus)
-        indexed_corpus = corpus
-
-    if bm25 is None:
-        return []
-
-    query_tokens = _tokenize(query)
-
-    if not query_tokens:
-        return []
-
-    scores = bm25.get_scores(query_tokens)
-
-    ranked = sorted(
-        zip(indexed_corpus, scores),
-        key=lambda item: float(item[1]),
-        reverse=True,
+def cached_corpus(owner_id, document_ids, loader):
+    # Ready documents are immutable; deleting/re-uploading produces a new document ID.
+    s = get_settings()
+    key = (
+        "docchat:corpus:"
+        + hashlib.sha256(
+            json.dumps([owner_id, sorted(document_ids)], separators=(",", ":")).encode()
+        ).hexdigest()
     )
-
-    return [
-        (document, float(score))
-        for document, score in ranked[:top_k]
-    ]
+    client = None
+    if s.redis_url:
+        try:
+            client = redis.Redis.from_url(s.redis_url, socket_timeout=1, socket_connect_timeout=1)
+            cached = client.get(key)
+            if cached:
+                rows = json.loads(cached)
+                if isinstance(rows, list) and all(
+                    r.get("owner_id") == owner_id and r.get("document_id") in document_ids for r in rows
+                ):
+                    return rows
+        except (redis.RedisError, ValueError, TypeError, AttributeError):
+            pass
+    rows = loader()
+    if client:
+        try:
+            raw = json.dumps(rows)
+            if len(raw) < 10_000_000:
+                client.setex(key, 300, raw)
+        except redis.RedisError:
+            pass
+    return rows

@@ -1,50 +1,57 @@
-from fastapi import APIRouter
-from sqlalchemy import text
-import redis as redis_lib
-from qdrant_client import QdrantClient
+from concurrent.futures import ThreadPoolExecutor
 
-from app.config.config import settings
-from app.database.session import engine
+import redis
+from fastapi import APIRouter, Depends
+from sqlalchemy import text
+
+from app.api.auth import require_host
+from app.config.config import get_settings
+from app.database.session import SessionLocal
+from app.models import User
+from app.vectorDB.vector_store import get_client
 
 router = APIRouter(prefix="/api/health", tags=["health"])
 
 
-@router.get("/services")
-def check_services():
-    results = {}
+def service_status():
+    def database():
+        with SessionLocal() as db:
+            db.execute(text("SELECT 1"))
 
-    # Postgres
-    try:
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-        results["postgres"] = "ok"
-    except Exception as e:
-        results["postgres"] = f"error: {e}"
+    def qdrant():
+        get_client().get_collections()
 
-    # Redis
-    try:
-        r = redis_lib.Redis.from_url(settings.redis_url, socket_connect_timeout=2)
-        r.ping()
-        results["redis"] = "ok"
-    except Exception as e:
-        results["redis"] = f"error: {e}"
+    def cache():
+        if not get_settings().redis_url:
+            return False
+        return redis.Redis.from_url(
+            get_settings().redis_url, socket_timeout=2, socket_connect_timeout=2
+        ).ping()
 
-    # Qdrant
-    try:
-        client = QdrantClient(url=settings.qdrant_url, timeout=2)
-        collections = [c.name for c in client.get_collections().collections]
-        results["qdrant"] = f"ok ({len(collections)} collections)"
-    except Exception as e:
-        results["qdrant"] = f"error: {e}"
+    def check(fn):
+        try:
+            return "available" if fn() is not False else "disabled"
+        except Exception:
+            return "unavailable"
 
-    # OpenAI — key presence only, no paid API call
-    results["openai_key_configured"] = bool(settings.openai_api_key)
-
-    all_ok = (
-        results["postgres"] == "ok"
-        and results["redis"] == "ok"
-        and results["qdrant"].startswith("ok")
-        and results["openai_key_configured"]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = dict(zip(("database", "qdrant", "redis"), pool.map(check, (database, qdrant, cache))))
+    s = get_settings()
+    results["groq"] = "configured_not_tested" if s.groq_api_key else "not_configured"
+    results["google_auth"] = "configured_not_tested" if s.google_client_id else "not_configured"
+    results["smtp"] = (
+        "configured_not_tested"
+        if s.smtp_host and (s.smtp_from_email or s.smtp_username)
+        else "not_configured"
     )
+    return results
 
-    return {"healthy": all_ok, "checks": results}
+
+@router.get("")
+def health_check():
+    return {"status": "running", "service": "DocChat AI"}
+
+
+@router.get("/services")
+def check_services(host: User = Depends(require_host)):
+    return service_status()
